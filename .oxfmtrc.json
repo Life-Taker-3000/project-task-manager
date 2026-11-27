@@ -1,0 +1,12 @@
+{
+  "singleQuote": true,
+  "ignorePatterns": [
+    "node_modules/**",
+    ".webpack/**",
+    ".qoder/**",
+    "out/**",
+    "portable/**"
+  ],
+  "printWidth": 80,
+  "sortPackageJson": false
+}

@@ -1,0 +1,126 @@
+@import './styles/globals.css';
+
+.xz-legacy {
+  min-height: 100%;
+  color: #1f2937;
+  background: #f5f6f8;
+}
+
+.xz-legacy button,
+.xz-legacy input,
+.xz-legacy textarea,
+.xz-legacy select {
+  font-size: 14px;
+}
+.app-shell {
+  height: 100vh;
+}
+.app-sidebar {
+  background: #111827 !important;
+  border-right: 1px solid #1f2937;
+  display: flex;
+  flex-direction: column;
+}
+.app-sidebar .xz-legacy .ant-menu {
+  background: transparent;
+  color: #cbd5e1;
+  flex: 1;
+}
+.app-sidebar .xz-legacy .ant-menu-item-selected {
+  background: #1f2937 !important;
+  color: #fff !important;
+}
+.app-sidebar .xz-legacy .ant-menu-item:hover {
+  background: #1f2937 !important;
+}
+.brand {
+  height: 72px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 20px;
+  color: white;
+}
+.brand-mark {
+  width: 36px;
+  height: 36px;
+  border: 1px solid #64748b;
+  display: grid;
+  place-items: center;
+  font-size: 18px;
+}
+.brand strong {
+  display: block;
+  font-size: 18px;
+  letter-spacing: 2px;
+}
+.brand span {
+  display: block;
+  color: #94a3b8;
+  font-size: 12px;
+  margin-top: 2px;
+}
+.workspace-switch {
+  padding: 0 16px 12px;
+}
+.workspace-switch .xz-legacy .ant-radio-button-wrapper {
+  font-size: 12px;
+}
+.demo-note {
+  margin: 0 16px 12px;
+  font-size: 12px;
+}
+.sidebar-foot {
+  padding: 16px;
+  color: #64748b;
+  font-size: 12px;
+  border-top: 1px solid #1f2937;
+}
+.app-header {
+  height: 72px;
+  min-height: 72px;
+  background: white;
+  border-bottom: 1px solid #e5e7eb;
+  padding: 0 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.app-content {
+  padding: 20px 24px;
+  overflow: auto;
+  background: #f5f6f8;
+}
+.app-content > .xz-legacy .ant-space {
+  width: 100%;
+}
+.app-loading {
+  height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 40px;
+}
+.xz-legacy .list-item-active {
+  background: #eff6ff !important;
+  border-radius: 6px;
+}
+.xz-legacy .ant-list-item-meta-title {
+  line-height: 1.6;
+}
+.xz-legacy .markdown-preview {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: 'Cascadia Code', Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.7;
+  margin: 0;
+}
+.xz-legacy .ant-card {
+  margin-bottom: 16px;
+}
+.xz-legacy .ant-card-head-title {
+  font-weight: 600;
+}
+.xz-legacy .ant-descriptions-item-label {
+  width: 130px;
+}
