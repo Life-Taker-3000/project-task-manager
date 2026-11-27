@@ -1,5 +1,16 @@
 import type { ModuleOptions } from 'webpack';
 
+export const tsxRule = {
+  test: /\.tsx?$/,
+  exclude: /(node_modules|\.webpack)/,
+  use: {
+    loader: 'ts-loader',
+    options: {
+      transpileOnly: true,
+    },
+  },
+};
+
 export const rules: Required<ModuleOptions>['rules'] = [
   // Add support for native node modules
   {
@@ -18,14 +29,5 @@ export const rules: Required<ModuleOptions>['rules'] = [
       },
     },
   },
-  {
-    test: /\.tsx?$/,
-    exclude: /(node_modules|\.webpack)/,
-    use: {
-      loader: 'ts-loader',
-      options: {
-        transpileOnly: true,
-      },
-    },
-  },
+  tsxRule,
 ];

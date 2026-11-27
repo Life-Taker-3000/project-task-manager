@@ -17,7 +17,8 @@
     "typecheck": "tsc --noEmit",
     "type-check": "npm run typecheck",
     "lint": "oxlint && oxfmt --check",
-    "icons:generate": "electron scripts/generate-icons.mjs"
+    "icons:generate": "electron scripts/generate-icons.mjs",
+    "launcher:build": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-launcher.ps1"
   },
   "devDependencies": {
     "@electron-forge/cli": "^8.0.1",

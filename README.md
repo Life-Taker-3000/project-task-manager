@@ -22,7 +22,7 @@
 
 ## 本地运行
 
-Windows 可直接双击 `Start-Project-Task-Manager.cmd`。启动器会检查 Node.js 和 npm，缺少依赖时自动安装。
+Windows 可直接双击 `项目任务管家.exe`。启动器使用项目标准图标，会检查 Node.js 和 npm，缺少依赖时自动安装；`Start-Project-Task-Manager.cmd` 保留供排查启动问题。需要重新编译启动器时运行 `npm run launcher:build`。
 
 也可以手动执行以下命令，建议使用 Node.js 22 或更高版本：
 

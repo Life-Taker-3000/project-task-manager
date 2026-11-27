@@ -2,7 +2,7 @@ import path from 'node:path';
 import { DefinePlugin } from 'webpack';
 import type { Configuration } from 'webpack';
 
-import { rules } from './webpack.rules';
+import { tsxRule } from './webpack.rules';
 import { plugins } from './webpack.plugins';
 
 export const rendererConfig: Configuration = {
@@ -13,7 +13,7 @@ export const rendererConfig: Configuration = {
   },
   module: {
     rules: [
-      ...rules,
+      tsxRule,
       {
         test: /\.css$/,
         use: [
@@ -39,6 +39,16 @@ export const rendererConfig: Configuration = {
   resolve: {
     alias: {
       '@': path.resolve(__dirname, 'src'),
+      react$: path.resolve(__dirname, 'node_modules/react/index.js'),
+      'react/jsx-runtime$': path.resolve(
+        __dirname,
+        'node_modules/react/jsx-runtime.js',
+      ),
+      'react-dom$': path.resolve(__dirname, 'node_modules/react-dom/index.js'),
+      'react-dom/client$': path.resolve(
+        __dirname,
+        'node_modules/react-dom/client.js',
+      ),
     },
     extensions: ['.js', '.ts', '.jsx', '.tsx', '.css'],
   },
