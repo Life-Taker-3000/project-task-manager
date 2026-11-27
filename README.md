@@ -22,7 +22,9 @@
 
 ## 本地运行
 
-建议使用 Node.js 22 或更高版本。
+Windows 可直接双击 `Start-Project-Task-Manager.cmd`。启动器会检查 Node.js 和 npm，缺少依赖时自动安装。
+
+也可以手动执行以下命令，建议使用 Node.js 22 或更高版本：
 
 ```bash
 npm ci
