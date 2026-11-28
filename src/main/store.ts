@@ -10,12 +10,23 @@ import { createDemoWorkspace, migratePresetWorkspace } from './demo';
 
 export class WorkspaceStore {
   private readonly workspaces = new Map<WorkspaceKind, Workspace>();
-  private readonly queues = new Map<WorkspaceKind, Promise<void>>();
+  private mutationQueue: Promise<unknown> = Promise.resolve();
 
   constructor(
-    private readonly directory: string,
+    private directory: string,
     private readonly defaultExportDirectory: string,
+    private readonly allowDemo = true,
+    private readonly beforeWrite?: (workspace: Workspace) => void,
   ) {}
+
+  get currentDirectory(): string {
+    return this.directory;
+  }
+
+  private assertDemoEnabled(kind: WorkspaceKind): void {
+    if (kind === 'demo' && !this.allowDemo)
+      throw new Error('正式成品不包含内置体验项目');
+  }
 
   private fileFor(kind: WorkspaceKind): string {
     return path.join(
@@ -24,7 +35,18 @@ export class WorkspaceStore {
     );
   }
 
+  private enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const task = this.mutationQueue.catch(() => undefined).then(operation);
+    this.mutationQueue = task;
+    return task;
+  }
+
   async load(kind: WorkspaceKind): Promise<Workspace> {
+    return this.enqueue(() => this.read(kind));
+  }
+
+  private async read(kind: WorkspaceKind): Promise<Workspace> {
+    this.assertDemoEnabled(kind);
     const cached = this.workspaces.get(kind);
     if (cached) return structuredClone(cached);
     await mkdir(this.directory, { recursive: true });
@@ -44,7 +66,7 @@ export class WorkspaceStore {
       workspace.analysisCaches ??= {};
       workspace.sourceExclusions ??= [];
       if (kind === 'demo' && migratePresetWorkspace(workspace)) {
-        await this.save(kind, workspace);
+        await this.write(kind, workspace);
         return structuredClone(workspace);
       }
     } catch (error) {
@@ -76,7 +98,7 @@ export class WorkspaceStore {
                 analysisCaches: {},
                 sourceExclusions: [],
               };
-        await this.save(kind, workspace);
+        await this.write(kind, workspace);
         return structuredClone(workspace);
       }
       const backup = `${file}.corrupt-${Date.now()}`;
@@ -97,6 +119,7 @@ export class WorkspaceStore {
     kind: WorkspaceKind,
     workspace: Workspace,
   ): Promise<void> {
+    this.beforeWrite?.(workspace);
     await mkdir(this.directory, { recursive: true });
     const file = this.fileFor(kind);
     const temporary = `${file}.${process.pid}.${Date.now()}.tmp`;
@@ -118,39 +141,42 @@ export class WorkspaceStore {
   }
 
   async save(kind: WorkspaceKind, workspace: Workspace): Promise<void> {
-    const previous = this.queues.get(kind) || Promise.resolve();
-    const task = previous
-      .catch(() => undefined)
-      .then(() => this.write(kind, workspace));
-    this.queues.set(kind, task);
-    await task;
+    await this.enqueue(() => this.write(kind, workspace));
+  }
+
+  async rebind(
+    directory: string,
+    kind: WorkspaceKind = 'real',
+  ): Promise<Workspace> {
+    return this.enqueue(async () => {
+      const candidate = new WorkspaceStore(
+        path.resolve(directory),
+        this.defaultExportDirectory,
+        this.allowDemo,
+        this.beforeWrite,
+      );
+      const workspace = await candidate.load(kind);
+      this.directory = candidate.currentDirectory;
+      this.workspaces.clear();
+      this.workspaces.set(kind, structuredClone(workspace));
+      return structuredClone(workspace);
+    });
   }
 
   async update(
     kind: WorkspaceKind,
     mutator: (workspace: Workspace) => void | Promise<void>,
   ): Promise<Workspace> {
-    await this.load(kind);
-    const previous = this.queues.get(kind) || Promise.resolve();
-    const task = previous
-      .catch(() => undefined)
-      .then(async () => {
-        const workspace = await this.load(kind);
-        await mutator(workspace);
-        await this.write(kind, workspace);
-        return structuredClone(workspace);
-      });
-    this.queues.set(
-      kind,
-      task.then(
-        () => undefined,
-        () => undefined,
-      ),
-    );
-    return task;
+    return this.enqueue(async () => {
+      const workspace = await this.read(kind);
+      await mutator(workspace);
+      await this.write(kind, workspace);
+      return structuredClone(workspace);
+    });
   }
 
   async resetDemo(): Promise<Workspace> {
+    this.assertDemoEnabled('demo');
     const workspace = createDemoWorkspace(this.defaultExportDirectory);
     await this.save('demo', workspace);
     return structuredClone(workspace);

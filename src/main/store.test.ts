@@ -25,6 +25,24 @@ async function temporaryStore(): Promise<{
 }
 
 describe('版本化本地工作区', () => {
+  it('正式成品禁用体验项目且不会生成体验工作区', async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'xuzhou-release-'));
+    directories.push(directory);
+    const store = new WorkspaceStore(directory, 'C:\\Downloads', false);
+    await expect(store.load('demo')).rejects.toThrow(
+      '正式成品不包含内置体验项目',
+    );
+    await expect(store.resetDemo()).rejects.toThrow(
+      '正式成品不包含内置体验项目',
+    );
+    await expect(
+      readFile(path.join(directory, 'demo-workspace.json')),
+    ).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    expect((await store.load('real')).projects).toHaveLength(0);
+  });
+
   it('保存后重新加载不丢记录，真实与演示隔离', async () => {
     const { store, directory } = await temporaryStore();
     const demo = await store.load('demo');
@@ -90,6 +108,74 @@ describe('版本化本地工作区', () => {
       'first',
       'second',
     ]);
+  });
+
+  it('明确切换工作区保留原文件，空白工作区从零开始', async () => {
+    const { store, directory } = await temporaryStore();
+    const original = await store.load('real');
+    original.projects.push({
+      ...createDemoWorkspace('C:\\Downloads').projects[0],
+      id: 'original',
+      name: '原工作区项目',
+    });
+    await store.save('real', original);
+    const originalFile = path.join(directory, 'real-workspace.json');
+    const originalBytes = await readFile(originalFile, 'utf8');
+    const legacy = await mkdtemp(path.join(os.tmpdir(), 'xuzhou-legacy-'));
+    const blank = await mkdtemp(path.join(os.tmpdir(), 'xuzhou-blank-'));
+    directories.push(legacy, blank);
+    await writeFile(
+      path.join(legacy, 'real-workspace.json'),
+      originalBytes,
+      'utf8',
+    );
+
+    expect((await store.rebind(legacy)).projects[0].id).toBe('original');
+    expect(await readFile(originalFile, 'utf8')).toBe(originalBytes);
+    expect((await store.rebind(blank)).projects).toHaveLength(0);
+    expect(store.currentDirectory).toBe(path.resolve(blank));
+    expect((await store.load('real')).projects).toHaveLength(0);
+    expect(await readFile(originalFile, 'utf8')).toBe(originalBytes);
+  });
+
+  it('工作区切换等待已排队的写入，切换后的写入落到新目录', async () => {
+    const { store, directory } = await temporaryStore();
+    const target = await mkdtemp(path.join(os.tmpdir(), 'xuzhou-target-'));
+    directories.push(target);
+    const writing = store.update('real', (workspace) => {
+      workspace.settings.defaultExportDirectory = 'C:\\BeforeSwitch';
+    });
+    const switched = store.rebind(target);
+    await Promise.all([writing, switched]);
+
+    await store.update('real', (workspace) => {
+      workspace.settings.defaultExportDirectory = 'C:\\AfterSwitch';
+    });
+    const original = await new WorkspaceStore(directory, 'C:\\Downloads').load(
+      'real',
+    );
+    const current = await new WorkspaceStore(target, 'C:\\Downloads').load(
+      'real',
+    );
+    expect(original.settings.defaultExportDirectory).toBe('C:\\BeforeSwitch');
+    expect(current.settings.defaultExportDirectory).toBe('C:\\AfterSwitch');
+  });
+
+  it('验收写入保护在修改文件前失败关闭', async () => {
+    const { store, directory } = await temporaryStore();
+    const guarded = new WorkspaceStore(
+      directory,
+      'C:\\Downloads',
+      false,
+      () => {
+        throw new Error('验收路径校验失败');
+      },
+    );
+    await expect(guarded.load('real')).rejects.toThrow('验收路径校验失败');
+    await expect(
+      readFile(path.join(directory, 'real-workspace.json')),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+    expect((await store.load('real')).projects).toHaveLength(0);
   });
 
   it('加载失败保留损坏原文件并给出明确错误', async () => {

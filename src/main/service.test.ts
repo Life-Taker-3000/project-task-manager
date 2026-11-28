@@ -55,6 +55,8 @@ import {
 } from '../shared/taskRecordState';
 import { isTaskValidForExport } from '../shared/core';
 import { WorkspaceStore } from './store';
+import { WorkspaceLocationManager } from './dataDirectory';
+import type { AcceptanceIsolation } from './acceptanceIsolation';
 import type { SyncAdapter } from './adapters';
 
 const directories: string[] = [];
@@ -144,6 +146,118 @@ function emptyWorkspace(): Workspace {
     settings: { defaultExportDirectory: os.tmpdir() },
   };
 }
+
+describe('明确选择工作区', () => {
+  it('接回历史工作区保留原记录且不自动同步，空白选择从零开始', async () => {
+    const appData = await mkdtemp(path.join(os.tmpdir(), 'xuzhou-locations-'));
+    const profile = await mkdtemp(path.join(os.tmpdir(), 'xuzhou-profile-'));
+    const blank = await mkdtemp(
+      path.join(os.tmpdir(), 'xuzhou-new-workspace-'),
+    );
+    directories.push(appData, profile, blank);
+    const legacy = path.join(appData, '序舟 AI项目管理');
+    await mkdir(legacy);
+    const original = emptyWorkspace();
+    const originalStore = new WorkspaceStore(legacy, 'C:\\Downloads', false);
+    await originalStore.save('real', original);
+    const originalBytes = await readFile(
+      path.join(legacy, 'real-workspace.json'),
+      'utf8',
+    );
+    const fetch = vi.fn(async () => ({
+      conversations: [],
+      tasks: [],
+      detail: '测试来源',
+    }));
+    const service = new AppService(
+      new WorkspaceStore(profile, 'C:\\Downloads', false),
+      {
+        workspaceLocations: new WorkspaceLocationManager(appData, profile),
+        codexSource: {
+          id: 'test',
+          name: 'test',
+          capabilities: {
+            rules: false,
+            taskReturn: false,
+            sessionDiscovery: false,
+            historyImport: false,
+            activeAnalysis: false,
+          },
+          fetch,
+        },
+      },
+    );
+
+    const initial = await service.load('real');
+    expect(initial.ok && initial.data!.projects).toHaveLength(0);
+    const locations = await service.workspaceLocations();
+    expect(locations.ok && locations.data!.legacy[0].path).toBe(legacy);
+    const restored = await service.selectWorkspace(legacy, 'existing');
+    expect(restored.ok && restored.data!.projects).toEqual(original.projects);
+    expect(restored.ok && restored.data!.tasks).toEqual(original.tasks);
+    expect(restored.ok && restored.data!.exports).toEqual(original.exports);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(
+      await readFile(path.join(legacy, 'real-workspace.json'), 'utf8'),
+    ).toBe(originalBytes);
+
+    const switched = await service.selectWorkspace(blank, 'blank');
+    expect(switched.ok && switched.data!.projects).toHaveLength(0);
+    expect(switched.ok && switched.data!.tasks).toHaveLength(0);
+    expect(switched.ok && switched.data!.syncRuns).toHaveLength(0);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(
+      await readFile(path.join(legacy, 'real-workspace.json'), 'utf8'),
+    ).toBe(originalBytes);
+    const current = await service.workspaceLocations();
+    expect(current.ok && current.data!.currentDirectory).toBe(
+      path.resolve(blank),
+    );
+  });
+
+  it('验收校验失败时同步在读取来源和写入前停止', async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'xuzhou-guard-'));
+    directories.push(directory);
+    const store = new WorkspaceStore(directory, os.tmpdir(), false);
+    const workspace = emptyWorkspace();
+    await store.save('real', workspace);
+    const file = path.join(directory, 'real-workspace.json');
+    const before = await readFile(file, 'utf8');
+    const fetch = vi.fn(async () => ({
+      conversations: [],
+      tasks: [],
+      detail: '测试来源',
+    }));
+    const acceptance = {
+      assertWorkspace: () => {
+        throw new Error('验收工作区指纹不匹配');
+      },
+      assertProjectPath: () => undefined,
+      assertExportPath: () => undefined,
+    } as unknown as AcceptanceIsolation;
+    const service = new AppService(store, {
+      acceptance,
+      codexSource: {
+        id: 'test',
+        name: 'test',
+        capabilities: {
+          rules: false,
+          taskReturn: false,
+          sessionDiscovery: false,
+          historyImport: false,
+          activeAnalysis: false,
+        },
+        fetch,
+      },
+    });
+
+    const result = await service.sync('real', undefined, 'startup');
+    expect(result.ok).toBe(false);
+    expect(result.ok ? '' : result.error).toContain('指纹不匹配');
+    expect(fetch).not.toHaveBeenCalled();
+    expect(await readFile(file, 'utf8')).toBe(before);
+  });
+});
 
 describe('桌面文本复制', () => {
   it('通过主进程复制有效文本并拒绝空内容', async () => {

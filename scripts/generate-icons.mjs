@@ -7,7 +7,7 @@ const projectRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   '..',
 );
-const sourcePath = path.resolve(projectRoot, '..', 'logo', '项目管理logo.svg');
+const sourcePath = path.join(projectRoot, 'resources', 'logo.svg');
 const resourcesPath = path.join(projectRoot, 'resources');
 const icoSizes = [16, 24, 32, 48, 64, 128, 256];
 
@@ -149,6 +149,7 @@ async function generate() {
     width: 1024,
     height: 1024,
     show: false,
+    paintWhenInitiallyHidden: true,
     transparent: true,
     frame: false,
     backgroundColor: '#00000000',

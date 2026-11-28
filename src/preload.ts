@@ -17,17 +17,24 @@ import type {
   Workspace,
   WorkspaceKind,
   WorkspaceChangeEvent,
+  StartupPhaseReport,
 } from './shared/model';
 import type { Project } from './shared/model';
 
 const api: DesktopApi = {
   appVersion: () => ipcRenderer.invoke('app:appVersion'),
+  demoEnabled: () => ipcRenderer.invoke('app:demoEnabled'),
+  reportStartupPhase: (report: StartupPhaseReport) =>
+    ipcRenderer.invoke('app:startupPhase', report),
   onReopened: (callback: () => void) => {
     const listener = (): void => callback();
     ipcRenderer.on('app:reopened', listener);
     return () => ipcRenderer.removeListener('app:reopened', listener);
   },
   load: (kind: WorkspaceKind) => ipcRenderer.invoke('app:load', kind),
+  workspaceLocations: () => ipcRenderer.invoke('app:workspaceLocations'),
+  selectWorkspace: (directory: string, mode: 'existing' | 'blank') =>
+    ipcRenderer.invoke('app:selectWorkspace', directory, mode),
   addProject: (kind: WorkspaceKind, input: AddProjectInput) =>
     ipcRenderer.invoke('app:addProject', kind, input),
   inspectProjectIdentity: (kind: WorkspaceKind, path: string) =>

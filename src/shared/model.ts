@@ -885,8 +885,28 @@ export interface ProposalDecisionInput {
   mergeDraft?: MergeDraft;
 }
 
+export interface WorkspaceLocation {
+  path: string;
+  label: string;
+  kind: 'legacy';
+}
+
+export interface WorkspaceLocations {
+  currentDirectory: string;
+  selectionAllowed: boolean;
+  legacy: WorkspaceLocation[];
+}
+
+export interface StartupPhaseReport {
+  phase: 'T4';
+  elapsedMs: number;
+  timeOrigin: number;
+}
+
 export interface DesktopApi {
+  reportStartupPhase(report: StartupPhaseReport): Promise<void>;
   appVersion(): Promise<string>;
+  demoEnabled(): Promise<boolean>;
   onReopened(callback: () => void): () => void;
   onWorkspaceChanged(
     callback: (event: WorkspaceChangeEvent) => void,
@@ -898,6 +918,11 @@ export interface DesktopApi {
     ApiResult<{ workspace: Workspace; result: ProjectRulesInstallResult }>
   >;
   load(workspace: WorkspaceKind): Promise<ApiResult<Workspace>>;
+  workspaceLocations(): Promise<ApiResult<WorkspaceLocations>>;
+  selectWorkspace(
+    directory: string,
+    mode: 'existing' | 'blank',
+  ): Promise<ApiResult<Workspace>>;
   addProject(
     workspace: WorkspaceKind,
     input: AddProjectInput,

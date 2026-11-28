@@ -16,11 +16,16 @@ const config: ForgeConfig = {
     asar: true,
     name: PRODUCT_NAME,
     electronZipDir: process.env.PROJECT_TASK_MANAGER_ELECTRON_ZIP_DIR,
-    executableName: 'XuzhouAIProjectManager',
+    executableName: PRODUCT_NAME,
     appBundleId: 'com.xuzhou.local.projectmanager',
     appCategoryType: 'public.app-category.productivity',
     icon: path.resolve(__dirname, 'resources/icon.ico'),
     extraResource: [path.resolve(__dirname, 'resources/icon.png')],
+    ignore: (file: string) => {
+      if (!file) return false;
+      if (!/^[/\\]\.webpack($|[/\\])/.test(file)) return true;
+      return /[^/\\]+\.c?js\.map$/.test(file);
+    },
   },
   rebuildConfig: {},
   makers: [new MakerSquirrel({}), new MakerZIP({}, ['win32'])],

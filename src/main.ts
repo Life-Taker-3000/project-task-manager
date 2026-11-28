@@ -1,38 +1,127 @@
-import { app, BrowserWindow, ipcMain } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain } from 'electron';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFile } from 'node:fs/promises';
 import path from 'node:path';
 import started from 'electron-squirrel-startup';
 import { AppService } from './main/service';
 import { WorkspaceStore } from './main/store';
-import { resolveDataDirectory } from './main/dataDirectory';
+import {
+  resolveDataDirectory,
+  WorkspaceLocationManager,
+} from './main/dataDirectory';
+import {
+  isSameRelease,
+  isUsableActiveInstance,
+  parseActiveInstance,
+  parseInstanceIdentity,
+  type InstanceIdentity,
+} from './main/instanceIdentity';
 import { PRODUCT_NAME } from './shared/product';
 import type { DemoScenario, WorkspaceKind } from './shared/model';
+import { AcceptanceIsolation } from './main/acceptanceIsolation';
+import { StartupTiming, launchTimingOrigin } from './main/startupTiming';
+import { performance } from 'node:perf_hooks';
 
 declare const MAIN_WINDOW_WEBPACK_ENTRY: string;
 declare const MAIN_WINDOW_PRELOAD_WEBPACK_ENTRY: string;
 
 if (started) app.quit();
-if (!app.isPackaged) {
+app.setName(PRODUCT_NAME);
+let acceptance: AcceptanceIsolation | null = null;
+let launchOrigin: ReturnType<typeof launchTimingOrigin>;
+try {
+  acceptance = AcceptanceIsolation.fromCommandLine(process.argv, app);
+  acceptance?.assertPaths();
+  launchOrigin = launchTimingOrigin(process.argv, Boolean(acceptance));
+} catch (error) {
+  const reason = error instanceof Error ? error.message : String(error);
+  dialog.showErrorBox('项目任务管家验收隔离失败', reason);
+  app.exit(1);
+  throw error;
+}
+if (!app.isPackaged && !acceptance) {
   app.commandLine.appendSwitch('remote-debugging-port', '9223');
 }
 
 let mainWindow: BrowserWindow | null = null;
+let workspaceOperationsReady = false;
+const demoEnabled = !app.isPackaged;
 const backgroundMode =
-  process.env.PROJECT_TASK_MANAGER_BACKGROUND === '1' ||
-  process.argv.includes('--background');
-app.setName(PRODUCT_NAME);
+  !app.isPackaged &&
+  (process.env.PROJECT_TASK_MANAGER_BACKGROUND === '1' ||
+    process.argv.includes('--background'));
+const instanceIdentity: InstanceIdentity = {
+  version: app.getVersion(),
+  executablePath: process.execPath,
+};
+const activeInstanceFile = path.join(
+  app.getPath('userData'),
+  'active-instance.json',
+);
+mkdirSync(app.getPath('userData'), { recursive: true });
+const startupTiming = new StartupTiming(
+  path.join(app.getPath('userData'), 'startup-timing.json'),
+  launchOrigin.epochMs,
+  launchOrigin.source,
+);
 if (process.platform === 'win32') {
   app.setAppUserModelId('com.xuzhou.local.projectmanager');
 }
-const gotLock = app.requestSingleInstanceLock();
+const gotLock = app.requestSingleInstanceLock(instanceIdentity);
+const configuredDataDirectory =
+  acceptance?.workspaceDirectory ||
+  (app.isPackaged ? undefined : process.env.PROJECT_TASK_MANAGER_DATA_DIR);
+const workspaceLocations = new WorkspaceLocationManager(
+  app.getPath('appData'),
+  app.getPath('userData'),
+  configuredDataDirectory,
+);
 const store = new WorkspaceStore(
   resolveDataDirectory(
     app.getPath('appData'),
     app.getPath('userData'),
-    process.env.PROJECT_TASK_MANAGER_DATA_DIR,
+    configuredDataDirectory,
   ),
-  app.getPath('downloads'),
+  acceptance?.exportDirectory || app.getPath('downloads'),
+  demoEnabled,
+  acceptance ? acceptance.assertWorkspace.bind(acceptance) : undefined,
 );
-const service = new AppService(store);
+const service = new AppService(store, {
+  workspaceLocations,
+  acceptance: acceptance || undefined,
+  onWorkspaceLoaded: (workspace) => {
+    if (workspace.kind === 'real') startupTiming.mark('T5');
+  },
+});
+
+function writeActiveInstance(): void {
+  writeFileSync(
+    activeInstanceFile,
+    `${JSON.stringify({ ...instanceIdentity, pid: process.pid, startedAt: new Date().toISOString() })}\n`,
+    'utf8',
+  );
+}
+
+function removeActiveInstance(): void {
+  try {
+    const active = parseActiveInstance(
+      JSON.parse(readFileSync(activeInstanceFile, 'utf8')),
+    );
+    if (active?.pid === process.pid)
+      rmSync(activeInstanceFile, { force: true });
+  } catch {
+    // 旧版或异常退出可能没有标记；锁释放后不应阻止下次启动。
+  }
+}
+
+function startupLog(message: string): void {
+  const line = `[${new Date().toLocaleString('zh-CN')}] [+${performance.now().toFixed(1)}ms] ${message}\n`;
+  void appendFile(
+    path.join(app.getPath('userData'), 'startup.log'),
+    line,
+    'utf8',
+  ).catch(() => undefined);
+}
 
 function workspaceKind(value: unknown): WorkspaceKind {
   if (value !== 'real' && value !== 'demo') throw new Error('无效工作区');
@@ -50,9 +139,22 @@ function demoScenario(value: unknown): DemoScenario {
 }
 
 function createWindow(): void {
+  startupLog('creating main window');
   const icon = app.isPackaged
     ? path.join(process.resourcesPath, 'icon.png')
     : path.join(app.getAppPath(), 'resources', 'icon.png');
+  let startupFailed = false;
+  const failStartup = (reason: string) => {
+    if (startupFailed) return;
+    startupFailed = true;
+    startupLog(`startup failed: ${reason}`);
+    dialog.showErrorBox(
+      '项目任务管家启动失败',
+      `${reason}\n\n日志：${path.join(app.getPath('userData'), 'startup.log')}`,
+    );
+    process.exitCode = 1;
+    app.quit();
+  };
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 920,
@@ -61,7 +163,7 @@ function createWindow(): void {
     title: PRODUCT_NAME,
     icon,
     backgroundColor: '#f5f6f8',
-    show: !backgroundMode,
+    show: false,
     paintWhenInitiallyHidden: true,
     webPreferences: {
       preload: MAIN_WINDOW_PRELOAD_WEBPACK_ENTRY,
@@ -73,22 +175,88 @@ function createWindow(): void {
     },
   });
   if (backgroundMode) mainWindow.setPosition(-32_000, -32_000, false);
+  mainWindow.once('ready-to-show', () => {
+    if (backgroundMode) {
+      startupLog('main window ready in background mode');
+      return;
+    }
+    mainWindow?.show();
+    startupTiming.mark('T2');
+    startupLog('main window shown');
+  });
   mainWindow.setMenuBarVisibility(false);
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   mainWindow.webContents.on('will-navigate', (event) => event.preventDefault());
-  void mainWindow.loadURL(MAIN_WINDOW_WEBPACK_ENTRY);
+  mainWindow.webContents.on('did-finish-load', () => {
+    startupTiming.mark('T3');
+    startupLog('renderer loaded');
+  });
+  mainWindow.webContents.on(
+    'did-fail-load',
+    (_event, _errorCode, errorDescription, _validatedURL, isMainFrame) => {
+      if (isMainFrame) failStartup(errorDescription);
+    },
+  );
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    startupLog(`render process gone: ${details.reason} ${details.exitCode}`);
+    if (!mainWindow?.isDestroyed())
+      failStartup(`渲染进程退出：${details.reason}`);
+  });
+  void mainWindow
+    .loadURL(MAIN_WINDOW_WEBPACK_ENTRY)
+    .catch((error: unknown) =>
+      failStartup(error instanceof Error ? error.message : String(error)),
+    );
   mainWindow.on('closed', () => {
+    startupLog('main window closed');
     mainWindow = null;
   });
 }
 
 function refresh(kind: WorkspaceKind): void {
-  void service.sync(kind, undefined, 'startup').catch(() => undefined);
+  if (!workspaceOperationsReady) return;
+  if (kind === 'demo' && !demoEnabled) return;
+  void service
+    .sync(kind, undefined, 'startup')
+    .then((result) => {
+      if (kind !== 'real') return;
+      startupTiming.complete(result.ok ? 'completed' : 'degraded');
+      startupLog(`startup sync ${result.ok ? 'completed' : 'degraded'}`);
+    })
+    .catch(() => {
+      if (kind !== 'real') return;
+      startupTiming.complete('degraded');
+      startupLog('startup sync degraded');
+    });
 }
 
 function registerIpc(): void {
+  ipcMain.handle('app:startupPhase', (_event, report: unknown) => {
+    if (
+      typeof report !== 'object' ||
+      report === null ||
+      !('phase' in report) ||
+      report.phase !== 'T4' ||
+      !('elapsedMs' in report) ||
+      typeof report.elapsedMs !== 'number' ||
+      !('timeOrigin' in report) ||
+      typeof report.timeOrigin !== 'number'
+    )
+      throw new Error('无效的启动阶段报告');
+    startupTiming.markRenderer('T4', report.elapsedMs, report.timeOrigin);
+    startupLog('React primary entry ready');
+  });
   ipcMain.handle('app:load', (_event, kind: unknown) =>
     service.load(workspaceKind(kind)),
+  );
+  ipcMain.handle('app:workspaceLocations', () => service.workspaceLocations());
+  ipcMain.handle(
+    'app:selectWorkspace',
+    (_event, directory: unknown, mode: unknown) =>
+      service.selectWorkspace(
+        typeof directory === 'string' ? directory : '',
+        mode === 'blank' ? 'blank' : 'existing',
+      ),
   );
   ipcMain.handle('app:addProject', (_event, kind: unknown, input: unknown) =>
     service.addProject(
@@ -286,6 +454,7 @@ function registerIpc(): void {
   );
   ipcMain.handle('app:resetDemo', () => service.resetDemo());
   ipcMain.handle('app:appVersion', () => app.getVersion());
+  ipcMain.handle('app:demoEnabled', () => demoEnabled);
   ipcMain.handle(
     'app:demoScenario',
     (_event, kind: unknown, scenario: unknown) =>
@@ -300,36 +469,86 @@ function registerIpc(): void {
 }
 
 if (!gotLock) {
+  let active: ReturnType<typeof parseActiveInstance> = null;
+  try {
+    active = parseActiveInstance(
+      JSON.parse(readFileSync(activeInstanceFile, 'utf8')),
+    );
+  } catch {
+    active = null;
+  }
+  if (!isUsableActiveInstance(active, instanceIdentity)) {
+    dialog.showErrorBox(
+      '项目任务管家无法启动',
+      '另一个版本或副本正在运行。请先退出正在使用的版本，再启动此版本。',
+    );
+  }
   app.quit();
 } else {
-  app.on('second-instance', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      if (!backgroundMode) mainWindow.focus();
-      mainWindow.webContents.send('app:reopened');
-    }
-    refresh('real');
-    refresh('demo');
-  });
-  app.whenReady().then(() => {
-    registerIpc();
-    service.onWorkspaceChanged((event) => {
-      for (const window of BrowserWindow.getAllWindows()) {
-        if (!window.isDestroyed())
-          window.webContents.send('app:workspaceChanged', event);
+  writeActiveInstance();
+  app.on('will-quit', removeActiveInstance);
+  app.on(
+    'second-instance',
+    (_event, _argv, _workingDirectory, additionalData) => {
+      const secondary = parseInstanceIdentity(additionalData);
+      if (!secondary || !isSameRelease(instanceIdentity, secondary)) {
+        void dialog.showMessageBox({
+          type: 'warning',
+          title: '项目任务管家',
+          message: '另一个版本或副本正在运行',
+          detail: '请先退出正在使用的版本，再启动此版本。',
+          buttons: ['知道了'],
+        });
+        return;
       }
-    });
-    createWindow();
-    refresh('real');
-    refresh('demo');
-    app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) {
-        createWindow();
-        refresh('real');
-        refresh('demo');
+      if (mainWindow) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        if (!mainWindow.isVisible()) {
+          mainWindow.center();
+          mainWindow.show();
+        }
+        mainWindow.focus();
+        mainWindow.webContents.send('app:reopened');
       }
+      refresh('real');
+      refresh('demo');
+    },
+  );
+  app
+    .whenReady()
+    .then(async () => {
+      startupLog(
+        `app ready version=${app.getVersion()} executable=${process.execPath}`,
+      );
+      startupTiming.mark('T1');
+      await acceptance?.verifyWorkspaceBeforeStartup();
+      acceptance?.assertPaths();
+      workspaceOperationsReady = true;
+      registerIpc();
+      service.onWorkspaceChanged((event) => {
+        for (const window of BrowserWindow.getAllWindows()) {
+          if (!window.isDestroyed())
+            window.webContents.send('app:workspaceChanged', event);
+        }
+      });
+      createWindow();
+      refresh('real');
+      refresh('demo');
+      app.on('activate', () => {
+        if (BrowserWindow.getAllWindows().length === 0) {
+          createWindow();
+          refresh('real');
+          refresh('demo');
+        }
+      });
+    })
+    .catch((error: unknown) => {
+      const reason = error instanceof Error ? error.message : String(error);
+      startupLog(`app ready failed: ${reason}`);
+      dialog.showErrorBox('项目任务管家启动失败', reason);
+      process.exitCode = 1;
+      app.quit();
     });
-  });
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') app.quit();
   });

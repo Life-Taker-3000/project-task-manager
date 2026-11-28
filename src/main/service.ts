@@ -68,6 +68,7 @@ import type {
   Workspace,
   WorkspaceChangeEvent,
   WorkspaceKind,
+  WorkspaceLocations,
 } from '../shared/model';
 import { taskStatuses } from '../shared/model';
 import {
@@ -150,6 +151,8 @@ import {
 } from './schemas';
 import { WorkspaceStore } from './store';
 import { ProjectFileStore, type ProjectFilesReadResult } from './projectFiles';
+import { WorkspaceLocationManager } from './dataDirectory';
+import type { AcceptanceIsolation } from './acceptanceIsolation';
 
 function ok<T>(data: T): ApiResult<T> {
   return { ok: true, data };
@@ -366,6 +369,8 @@ function emptyLegacyResult(timestamp: string): LegacyImportResult {
 }
 
 export interface AppServiceOptions {
+  acceptance?: AcceptanceIsolation;
+  workspaceLocations?: WorkspaceLocationManager;
   projectFiles?: ProjectFileStore;
   codexSource?: SyncAdapter;
   analyzer?: (
@@ -373,6 +378,7 @@ export interface AppServiceOptions {
     options: AnalysisRunOptions,
   ) => Promise<AnalysisOutput>;
   analysisTimeoutMs?: number;
+  onWorkspaceLoaded?: (workspace: Workspace) => void;
 }
 
 interface ProjectSyncPreparation {
@@ -648,6 +654,11 @@ export class AppService {
     options: AnalysisRunOptions,
   ) => Promise<AnalysisOutput>;
   private readonly analysisTimeoutMs: number;
+  private readonly locationManager?: WorkspaceLocationManager;
+  private readonly acceptance?: AcceptanceIsolation;
+  private readonly onWorkspaceLoaded?: (workspace: Workspace) => void;
+  private workspaceSwitch: Promise<unknown> = Promise.resolve();
+  private workspaceSwitchInProgress = false;
 
   constructor(
     private readonly store: WorkspaceStore,
@@ -657,6 +668,9 @@ export class AppService {
     this.codexSource = options.codexSource || new CodexSyncAdapter();
     this.analyzer = options.analyzer || runIncrementalAnalysis;
     this.analysisTimeoutMs = options.analysisTimeoutMs || 120_000;
+    this.locationManager = options.workspaceLocations;
+    this.acceptance = options.acceptance;
+    this.onWorkspaceLoaded = options.onWorkspaceLoaded;
   }
 
   onWorkspaceChanged(
@@ -677,10 +691,67 @@ export class AppService {
 
   async load(kind: WorkspaceKind): Promise<ApiResult<Workspace>> {
     return guarded(async () => {
+      await this.workspaceSwitch.catch(() => undefined);
       const workspace = await this.store.load(kind);
+      this.acceptance?.assertWorkspace(workspace);
       if (workspace.kind !== kind) throw new Error('工作区类型不匹配');
+      this.onWorkspaceLoaded?.(workspace);
       return workspace;
     });
+  }
+
+  async workspaceLocations(): Promise<ApiResult<WorkspaceLocations>> {
+    return guarded(async () => {
+      if (!this.locationManager)
+        throw new Error('当前运行模式不支持切换工作区');
+      return this.locationManager.list();
+    });
+  }
+
+  async selectWorkspace(
+    directory: string,
+    mode: 'existing' | 'blank',
+  ): Promise<ApiResult<Workspace>> {
+    if (this.workspaceSwitchInProgress)
+      return fail(new Error('工作区切换正在进行，请稍后重试'));
+    if (mode !== 'existing' && mode !== 'blank')
+      return fail(new Error('无效的工作区选择方式'));
+    const operation = this.workspaceSwitch
+      .catch(() => undefined)
+      .then(async () => {
+        if (!this.locationManager)
+          throw new Error('当前运行模式不支持切换工作区');
+        this.workspaceSwitchInProgress = true;
+        try {
+          await Promise.all([
+            ...[...this.syncInFlight.values()].map((task) =>
+              task.catch(() => undefined),
+            ),
+            ...[...this.analysisInFlight.values()].map((task) =>
+              task.catch(() => undefined),
+            ),
+          ]);
+          const previousDirectory = this.store.currentDirectory;
+          const target = await this.locationManager.select(directory, mode);
+          const workspace = await this.store.rebind(target, 'real');
+          if (workspace.kind !== 'real')
+            throw new Error('所选工作区类型不匹配');
+          try {
+            await this.locationManager.recordSelection(target);
+          } catch (error) {
+            await this.store.rebind(previousDirectory, 'real');
+            throw new Error(
+              `工作区已切回原目录，但保存选择失败：${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
+          this.emitWorkspace(workspace, '工作区已明确切换，尚未执行同步');
+          return workspace;
+        } finally {
+          this.workspaceSwitchInProgress = false;
+        }
+      });
+    this.workspaceSwitch = operation;
+    return guarded(() => operation);
   }
 
   async inspectProjectIdentity(
@@ -697,6 +768,7 @@ export class AppService {
           ? await this.projectFiles.inspectIdentities(pathInfo.resolvedPath)
           : [];
       const workspace = await this.store.load(kind);
+      this.acceptance?.assertWorkspace(workspace);
       const projectPaths = await Promise.all(
         workspace.projects.map(async (project) => ({
           project,
@@ -826,6 +898,7 @@ export class AppService {
     return guarded(() =>
       this.serializeProjectRegistration(async () => {
         const parsed = addProjectSchema.parse(input);
+        this.acceptance?.assertProjectPath(parsed.path);
         const inspected = await this.inspectProjectIdentity(kind, parsed.path);
         if (!inspected.ok || !inspected.data)
           throw new Error(inspected.error || '暂时无法检查项目关联');
@@ -1248,6 +1321,7 @@ export class AppService {
     projectId: string,
   ): Promise<Workspace> {
     const workspace = await this.store.load(kind);
+    this.acceptance?.assertWorkspace(workspace);
     try {
       const result = await this.codexSource.fetch(workspace, projectId);
       return await this.store.update(kind, (current) => {
@@ -2041,6 +2115,7 @@ export class AppService {
   ): Promise<ApiResult<Workspace>> {
     return guarded(async () => {
       const workspace = await this.store.load(kind);
+      this.acceptance?.assertWorkspace(workspace);
       const task = workspace.tasks.find((item) => item.id === taskId);
       if (!task) throw new Error('任务不存在');
       const record = taskSpecRecord(task);
@@ -2171,6 +2246,7 @@ export class AppService {
   ): Promise<void> {
     if (kind === 'demo') return;
     const workspace = await this.store.load(kind);
+    this.acceptance?.assertWorkspace(workspace);
     const project = workspace.projects.find((item) => item.id === projectId);
     const pending = workspace.outbox?.find(
       (item) => item.recordId === recordId,
@@ -2527,6 +2603,7 @@ export class AppService {
   ): Promise<ApiResult<Workspace>> {
     return guarded(async () => {
       const workspace = await this.store.load(kind);
+      this.acceptance?.assertWorkspace(workspace);
       const project = workspace.projects.find((item) => item.id === projectId);
       if (!project) throw new Error('项目不存在');
       const source =
@@ -2651,6 +2728,7 @@ export class AppService {
       const parsed = analysisSchema.parse(input);
       if (kind === 'real') {
         const workspace = await this.store.load(kind);
+        this.acceptance?.assertWorkspace(workspace);
         const project = workspace.projects.find(
           (item) => item.id === parsed.projectId,
         );
@@ -2747,6 +2825,7 @@ export class AppService {
   ): Promise<ApiResult<Workspace>> {
     return guarded(async () => {
       const workspace = await this.store.load(kind);
+      this.acceptance?.assertWorkspace(workspace);
       const run = workspace.analysisRuns.find((item) => item.id === runId);
       if (!run) throw new Error('分析任务不存在');
       if (kind === 'real') this.analysisControllers.get(run.projectId)?.abort();
@@ -3789,6 +3868,7 @@ export class AppService {
     return guarded(async () => {
       if (kind === 'demo') throw new Error('演示工作区不写入项目规则');
       const workspace = await this.store.load(kind);
+      this.acceptance?.assertWorkspace(workspace);
       const project = workspace.projects.find((item) => item.id === projectId);
       if (!project || project.accessStatus !== '已登记')
         throw new Error('项目不存在或路径失效');
@@ -3872,6 +3952,7 @@ export class AppService {
       const parsed = toolIdentitySchema.parse({ projectId, tool });
       if (kind === 'demo') throw new Error('演示工作区不生成真实接入确认');
       const workspace = await this.store.load(kind);
+      this.acceptance?.assertWorkspace(workspace);
       const project = workspace.projects.find((item) => item.id === projectId);
       if (!project || project.accessStatus !== '已登记')
         throw new Error('项目不存在或路径失效');
@@ -4133,6 +4214,7 @@ export class AppService {
       const parsed = toolIdentitySchema.parse({ projectId, tool });
       if (kind === 'demo') throw new Error('演示工作区不检查真实接入确认');
       const workspace = await this.store.load(kind);
+      this.acceptance?.assertWorkspace(workspace);
       const project = workspace.projects.find((item) => item.id === projectId);
       if (!project || project.accessStatus !== '已登记')
         throw new Error('项目不存在或路径失效');
@@ -4216,7 +4298,11 @@ export class AppService {
     mode: 'startup' | 'manual' | 'demo' = 'manual',
   ): Promise<ApiResult<Workspace>> {
     try {
+      if (this.workspaceSwitchInProgress)
+        throw new Error('工作区切换期间不执行同步');
+      await this.workspaceSwitch.catch(() => undefined);
       const initial = await this.store.load(kind);
+      this.acceptance?.assertWorkspace(initial);
       if (kind !== initial.kind) throw new Error('工作区类型不匹配');
       const targets = initial.projects.filter(
         (item) =>
@@ -4650,6 +4736,7 @@ export class AppService {
     return guarded(async () => {
       const parsed = exportSchema.parse(input);
       const workspace = await this.store.load(kind);
+      this.acceptance?.assertWorkspace(workspace);
       const project = workspace.projects.find(
         (item) => item.id === parsed.projectId,
       );
@@ -4677,6 +4764,7 @@ export class AppService {
           workspace.settings.defaultExportDirectory ||
           app.getPath('downloads'),
       );
+      this.acceptance?.assertExportPath(directory);
       await mkdir(directory, { recursive: true });
       const ordered = sortTasksByDependency(readable);
       const identity =
@@ -4778,6 +4866,7 @@ export class AppService {
         if (parsed.directory && !path.isAbsolute(parsed.directory))
           throw new Error('导出目录必须是绝对路径');
         let workspace = await this.store.load(kind);
+        this.acceptance?.assertWorkspace(workspace);
         const project = workspace.projects.find(
           (item) => item.id === parsed.input.projectId,
         );
@@ -4819,6 +4908,7 @@ export class AppService {
             workspace.settings.defaultExportDirectory ||
             app.getPath('downloads'),
         );
+        this.acceptance?.assertExportPath(directory);
         await mkdir(directory, { recursive: true });
         const identity =
           kind === 'real'
@@ -5138,6 +5228,7 @@ export class AppService {
   > {
     return guarded(async () => {
       const workspace = await this.store.load(kind);
+      this.acceptance?.assertWorkspace(workspace);
       const records = workspace.exports.filter(
         (record) =>
           record.type === '任务' &&
@@ -5167,6 +5258,7 @@ export class AppService {
       if (parsed.directory && !path.isAbsolute(parsed.directory))
         throw new Error('导出目录必须是绝对路径');
       const workspace = await this.store.load(kind);
+      this.acceptance?.assertWorkspace(workspace);
       const record = workspace.exports.find(
         (item) => item.id === parsed.recordId,
       );
@@ -5178,6 +5270,7 @@ export class AppService {
           workspace.settings.defaultExportDirectory ||
           app.getPath('downloads'),
       );
+      this.acceptance?.assertExportPath(targetDirectory);
       const sameDirectory =
         normalizedPath(path.dirname(record.filePath)) ===
         normalizedPath(targetDirectory);
@@ -5214,6 +5307,7 @@ export class AppService {
   ): Promise<ApiResult<undefined>> {
     return guarded(async () => {
       const workspace = await this.store.load(kind);
+      this.acceptance?.assertWorkspace(workspace);
       const record = workspace.exports.find((item) => item.id === recordId);
       if (!record?.filePath) throw new Error('导出记录不存在');
       const error = await shell.openPath(path.dirname(record.filePath));
@@ -5238,6 +5332,7 @@ export class AppService {
   ): Promise<ApiResult<Workspace>> {
     return guarded(async () => {
       const workspace = await this.store.load(kind);
+      this.acceptance?.assertWorkspace(workspace);
       const project = workspace.projects.find((item) => item.id === projectId);
       if (!project) throw new Error('项目不存在');
       const content = buildHandbook(workspace, projectId);
@@ -5245,6 +5340,7 @@ export class AppService {
         directory ||
         workspace.settings.defaultExportDirectory ||
         app.getPath('downloads');
+      this.acceptance?.assertExportPath(targetDirectory);
       await mkdir(targetDirectory, { recursive: true });
       const output = await writeFileExclusive(
         targetDirectory,
@@ -5352,6 +5448,8 @@ export class AppService {
   api(): DesktopApi {
     return {
       appVersion: async () => app.getVersion(),
+      demoEnabled: async () => !app.isPackaged,
+      reportStartupPhase: async () => undefined,
       onReopened: () => () => undefined,
       load: (kind) => this.load(kind),
       addProject: (kind, input) => this.addProject(kind, input),
@@ -5366,6 +5464,9 @@ export class AppService {
       previewLegacy: (target) => this.previewLegacy(target),
       takeoverLegacy: (kind, id) => this.takeoverLegacy(kind, id),
       chooseDirectory: () => this.chooseDirectory(),
+      workspaceLocations: () => this.workspaceLocations(),
+      selectWorkspace: (directory, mode) =>
+        this.selectWorkspace(directory, mode),
       chooseMarkdown: () => this.chooseMarkdown(),
       importTasks: (kind, input) => this.importTasks(kind, input),
       updateTask: (kind, id, patch) => this.updateTask(kind, id, patch),

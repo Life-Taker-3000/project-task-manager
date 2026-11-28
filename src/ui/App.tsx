@@ -97,6 +97,7 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [loadError, setLoadError] = useState('');
+  const [demoEnabled, setDemoEnabled] = useState(false);
   const [page, setPage] = useState<PageKey>('tasks');
   const [focus, setFocus] = useState<FocusTarget | undefined>();
   const [dirty, setDirty] = useState(false);
@@ -116,21 +117,48 @@ export default function App() {
     text: string;
   } | null>(null);
 
+  const loadRequest = useRef(0);
+  const startupEntryReported = useRef(false);
   const load = useCallback(
     async (targetKind = kind) => {
+      const request = ++loadRequest.current;
+      let timedOut = false;
       setLoading(true);
+      setLoadError('');
+      const timer = window.setTimeout(() => {
+        if (request !== loadRequest.current) return;
+        timedOut = true;
+        setLoadError('本地工作区读取超时，请重试或查看启动日志。');
+        setLoading(false);
+      }, 15_000);
       try {
         const result = await window.desktop.load(targetKind);
+        if (request !== loadRequest.current || timedOut) return;
         setWorkspace(unwrap(result));
         setLoadError('');
       } catch (error) {
+        if (request !== loadRequest.current || timedOut) return;
         setLoadError(error instanceof Error ? error.message : String(error));
       } finally {
-        setLoading(false);
+        window.clearTimeout(timer);
+        if (request === loadRequest.current) setLoading(false);
       }
     },
     [kind],
   );
+
+  useEffect(() => {
+    let active = true;
+    void window.desktop
+      .demoEnabled()
+      .then((enabled) => {
+        if (active) setDemoEnabled(enabled);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     void load();
@@ -250,6 +278,7 @@ export default function App() {
   };
 
   const selectBuiltInProject = (projectId: string): void => {
+    if (!demoEnabled) return;
     setProjectPanelOpen(false);
     if (kind === 'demo') {
       changeProject(projectId);
@@ -413,6 +442,25 @@ export default function App() {
         ['待审批', '暂缓', '已过期'].includes(proposal.status),
     ).length || 0;
 
+  useEffect(() => {
+    if (!workspace || startupEntryReported.current) return;
+    const frame = window.requestAnimationFrame(() => {
+      const entry = document.querySelector<HTMLButtonElement>(
+        '[data-startup-entry]',
+      );
+      if (!entry || entry.disabled) return;
+      startupEntryReported.current = true;
+      void window.desktop
+        .reportStartupPhase({
+          phase: 'T4',
+          elapsedMs: performance.now(),
+          timeOrigin: performance.timeOrigin,
+        })
+        .catch(() => undefined);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [workspace]);
+
   if (entryState === 'loading' && !workspace)
     return (
       <div className="grid h-full place-items-center bg-background text-sm text-muted-foreground">
@@ -486,6 +534,7 @@ export default function App() {
         <div className="flex h-14 items-center border-b px-1">
           <Button
             variant="ghost"
+            data-startup-entry
             className="h-10 min-w-0 flex-1 justify-start gap-1 px-2"
             aria-label={projectPanelOpen ? '收起项目面板' : '展开项目面板'}
             aria-expanded={projectPanelOpen}
@@ -577,7 +626,7 @@ export default function App() {
             onOpenChange={setProjectPanelOpen}
             onSelect={(projectId) => void changeProject(projectId)}
             onSelectBuiltIn={selectBuiltInProject}
-            showBuiltIn={kind === 'real'}
+            showBuiltIn={kind === 'real' && demoEnabled}
             onAdd={() => setProjectWizardOpen(true)}
           />
         }
